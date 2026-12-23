@@ -1,119 +1,95 @@
 import torch
 import torch.nn as nn
-import numpy as np
 
 
 NORM_PPF_0_75 = 0.6745
 
 
 class WeightQuantizer(nn.Module):
+    """Learn signed per-filter weights or unsigned per-layer ReLU activations."""
 
-    def __init__(self, nbit, num_filters, method='QEM'):
+    def __init__(self, nbit, num_filters, method='QEM', kernel_size=(3, 3), *,
+                 is_activation=False):
         super().__init__()
         self.nbit = nbit
-        if self.nbit == 0:
+        self.is_activation = is_activation
+        if nbit == 0:
             return
+        if is_activation and num_filters != 1:
+            raise ValueError("Activation quantization uses one basis per layer")
         self.num_filters = num_filters
         self.method = method
-        init_basis = []
-        n = num_filters * 3 * 3 if num_filters > 1 else 2
-        base = NORM_PPF_0_75 * ((2. / n) ** 0.5) / (2 ** (nbit - 1))
-        for i in range(num_filters):
-            t = [(2 ** j) * base for j in range(nbit)]
-            init_basis.append(t)
-        if method == 'QEM':
-            self.basis = nn.Parameter(torch.Tensor(init_basis), requires_grad=False)
-        else:
-            self.basis = nn.Parameter(torch.Tensor(init_basis), requires_grad=True)
-        num_levels = 2 ** nbit
-        init_level_multiplier = []
-        for i in range(num_levels):
-            level_multiplier_i = [0. for j in range(nbit)]
-            level_number = i
-            for j in range(nbit):
-                binary_code = level_number % 2
-                if binary_code == 0:
-                    binary_code = -1
-                level_multiplier_i[j] = float(binary_code)
-                level_number = level_number // 2
-            init_level_multiplier.append(level_multiplier_i)
-        self.level_multiplier = nn.Parameter(torch.Tensor(init_level_multiplier), requires_grad=False)
-        init_thrs_multiplier = []
-        for i in range(1, num_levels):
-            thrs_multiplier_i = [0. for j in range(num_levels)]
-            thrs_multiplier_i[i - 1] = 0.5
-            thrs_multiplier_i[i] = 0.5
-            init_thrs_multiplier.append(thrs_multiplier_i)
-        self.thrs_multiplier = nn.Parameter(torch.Tensor(init_thrs_multiplier), requires_grad=False)
-        self.level_codes_channelwise = nn.Parameter(torch.zeros(num_filters, num_levels, nbit), requires_grad=False)
-        self.eps = nn.Parameter(torch.eye(nbit), requires_grad=False)
         self.record = []
-    
+        self.fast_qem = False
+
+        num_levels = 2 ** nbit
+        powers = 2 ** torch.arange(nbit)
+        codes = ((torch.arange(num_levels)[:, None] // powers) % 2).float()
+        if is_activation:
+            scale = 2 * NORM_PPF_0_75 / (num_levels - 1)
+            self.register_buffer('codes', codes)
+        else:
+            if isinstance(kernel_size, int):
+                kernel_size = (kernel_size, kernel_size)
+            n = num_filters * kernel_size[0] * kernel_size[1]
+            scale = NORM_PPF_0_75 * (2. / n) ** 0.5 / (2 ** (nbit - 1))
+            self.register_buffer('level_multiplier', 2 * codes - 1)
+            self.register_buffer('eps', torch.eye(nbit))
+            # Keep the original weight checkpoint key for strict loading.
+            self.register_buffer('level_codes_channelwise',
+                                 torch.zeros(num_filters, num_levels, nbit))
+
+        init_basis = (scale * powers.float()).repeat(num_filters, 1)
+        self.basis = nn.Parameter(init_basis, requires_grad=(method == 'BP'))
+        eye = torch.eye(num_levels)
+        self.register_buffer('thrs_multiplier', (eye[1:] + eye[:-1]) * 0.5,
+                             persistent=not is_activation)
+
+    @torch.no_grad()
+    def _record_fit(self, data, codes):
+        transposed = codes.transpose(1, 2)
+        gram = torch.bmm(transposed, codes)
+        rhs = torch.bmm(transposed, data.to(codes.dtype).unsqueeze(-1))
+        old = self.basis.unsqueeze(-1)
+        if self.is_activation:
+            # Preserve unobserved directions, including an all-zero ReLU batch.
+            fit = old + torch.linalg.pinv(gram, hermitian=True) @ (rhs - gram @ old)
+        else:
+            # Solve the small regularized systems in double precision so the
+            # prior is retained even when a weight channel is rank deficient.
+            reg = max(1e-4, torch.finfo(gram.dtype).eps * codes.size(1) * self.nbit)
+            fit = torch.linalg.solve(gram.double() + reg * self.eps.double(),
+                                     rhs.double() + reg * old.double())
+        self.record.append(fit.to(self.basis.dtype).squeeze(-1).unsqueeze(0))
+
     def forward(self, x, training=False):
         if self.nbit == 0:
             return x
-        nbit = self.nbit
-        num_filters = self.num_filters
-        num_levels = 2 ** self.nbit
+        if not self.is_activation and x.size(0) != self.num_filters:
+            raise ValueError("Expected one weight filter per output channel")
+        if (self.fast_qem and x.is_cuda and self.nbit == 2 and self.method == 'QEM'
+                and (training or not torch.is_grad_enabled())):
+            from qem_cuda import quantize
+            return quantize(self, x, training, weight=not self.is_activation)
 
-        assert x.size(0) == num_filters
-
-        levels = torch.mm(self.basis, self.level_multiplier.t())
-        levels, sort_id = torch.topk(levels, k=num_levels, dim=1, largest=False)
-        thrs = torch.mm(levels, self.thrs_multiplier.t())
-
-        reshape_x = x.view(num_filters, -1)
-
-        level_codes_channelwise = self.level_codes_channelwise
-        for i in range(num_levels):
-            eq = (sort_id == i).unsqueeze(2).expand(num_filters, num_levels, nbit)
-            level_codes_channelwise = torch.where(eq, self.level_multiplier[i].view(-1).expand_as(level_codes_channelwise), level_codes_channelwise)
-        y = torch.zeros_like(reshape_x) + levels[:, 0].view(-1, 1)
-        bits_y = reshape_x.clone().unsqueeze(2).expand(num_filters, reshape_x.size(1), nbit)
-        bits_y = bits_y * 0 - 1
-        for i in range(num_levels - 1):
-            gt = reshape_x >= thrs[:, i].view(-1, 1)
-            y = torch.where(gt, levels[:, i + 1].view(-1, 1).expand_as(y), y)
-            tt = gt.unsqueeze(2).expand(list(reshape_x.size()) + [nbit])
-            bits_y = torch.where(tt, level_codes_channelwise[:, i + 1].view(num_filters, 1, nbit).expand_as(bits_y), bits_y)
-        if training and self.method == 'QEM':
-            BT = bits_y.view(num_filters, -1, nbit)
-            B = BT.transpose(1, 2)
-            BxBT = torch.bmm(B, BT)
-            try:
-                BxBT_inv = torch.inverse(BxBT)
-            except RuntimeError:
-                BxBT += self.eps
-                BxBT_inv = torch.inverse(BxBT)
-            else:
-                BxX = torch.bmm(B, x.view(num_filters, -1, 1))
-                new_basis = torch.bmm(BxBT_inv, BxX)
-                new_basis = torch.topk(new_basis, k=nbit, dim=1, largest=False)[0]
-                self.record.append(new_basis.view(num_filters, nbit).unsqueeze(0))
-        y = y.view_as(x)
-        if num_filters > 1:
-            return y + x + x.detach() * -1
-        else:
-            t = torch.clamp(x, levels.min().item(), levels.max().item())
-            return y + t + t.detach() * -1
+        codes = self.codes if self.is_activation else self.level_multiplier
+        levels, order = (self.basis @ codes.t()).sort(dim=1)
+        data = x.reshape(self.num_filters, -1)
+        with torch.no_grad():
+            thresholds = levels @ self.thrs_multiplier.t()
+            bins = torch.searchsorted(thresholds.contiguous(), data.contiguous())
+            if training and self.method == 'QEM':
+                self._record_fit(data, codes[order.gather(1, bins)])
+        y = levels.gather(1, bins).reshape_as(x)
+        ste = x.clamp(max=levels[0, -1].detach()) if self.is_activation else x
+        return y + (ste - ste.detach())
 
 
-class ActivationQuantizer(nn.Module):
+class ActivationQuantizer(WeightQuantizer):
+    """Keep the activation API and checkpoint layout while sharing the algorithm."""
 
     def __init__(self, nbit, method='QEM'):
-        super().__init__()
-        self.nbit = nbit
-        if self.nbit == 0:
-            return
-        self.weight_quantizer = WeightQuantizer(nbit, num_filters=1, method=method)
-    
-    def forward(self, x, training=False):
-        if self.nbit == 0:
-            return x
-        t = x.view(1, -1)
-        y = self.weight_quantizer(t, training)
-        y = y.view_as(x)
-        return y
+        super().__init__(nbit, num_filters=1, method=method, is_activation=True)
 
 
 class QuantConv2d(nn.Conv2d):
@@ -122,7 +98,7 @@ class QuantConv2d(nn.Conv2d):
         super().__init__(**kwargs)
         self.w_bit = w_bit
         self.a_bit = a_bit
-        self.weight_quantizer = WeightQuantizer(w_bit, self.out_channels, method=method)
+        self.weight_quantizer = WeightQuantizer(w_bit, self.out_channels, method=method, kernel_size=self.kernel_size)
         self.activation_quantizer = ActivationQuantizer(a_bit, method=method)
     
     def forward(self, x):

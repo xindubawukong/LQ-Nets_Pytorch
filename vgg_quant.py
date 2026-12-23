@@ -92,7 +92,8 @@ cfgs = {
 def _vgg(arch, cfg, batch_norm, pretrained, progress, **kwargs):
     if pretrained:
         kwargs['init_weights'] = False
-    model = VGG(make_layers(cfgs[cfg], batch_norm=batch_norm, **kwargs))
+    model = VGG(make_layers(cfgs[cfg], batch_norm=batch_norm, **kwargs),
+                num_classes=kwargs.get('num_classes', 1000))
     if pretrained:
         state_dict = load_state_dict_from_url(model_urls[arch],
                                               progress=progress)
